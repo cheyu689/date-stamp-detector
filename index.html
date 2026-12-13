@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>日期戳识别小工具</title>
+  <style>
+    :root { font-family: system-ui, "Microsoft YaHei", sans-serif; color: #202124; background: #f5f6f8; }
+    * { box-sizing: border-box; }
+    body { max-width: 1100px; margin: 0 auto; padding: 28px 18px 48px; }
+    h1 { margin: 0 0 8px; font-size: 1.7rem; }
+    p { line-height: 1.65; }
+    .intro { color: #555; margin: 0 0 20px; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 16px 0; }
+    button, .file-label { border: 0; border-radius: 8px; padding: 10px 15px; color: white; background: #2457c5; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    .file-label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+    .status { color: #555; min-height: 1.5em; }
+    .dropzone { border: 2px dashed #aab2c0; border-radius: 12px; padding: 18px; text-align: center; background: white; color: #555; }
+    .dropzone.active { border-color: #2457c5; background: #eef3ff; }
+    .stage { margin-top: 18px; padding: 12px; min-height: 180px; display: grid; place-items: center; background: #e7e9ed; border-radius: 12px; overflow: auto; }
+    canvas { display: block; max-width: 100%; height: auto; background: white; }
+    .results { margin-top: 20px; }
+    .results h2 { font-size: 1.15rem; }
+    .candidate { padding: 12px 14px; margin: 8px 0; border-radius: 8px; background: white; border: 1px solid #dce0e6; }
+    .candidate strong { color: #173f9d; }
+    .note { color: #666; font-size: .92rem; }
+    code { background: #eceef2; padding: 1px 4px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>日期戳识别小工具</h1>
+  <p class="intro">选择或拖入扫描照片，页面会按像素颜色寻找橙色、红色的印刷日期戳，并标出可能的区域。图像只在当前浏览器页面处理。</p>
+  <div class="dropzone" id="dropzone">把图片拖到这里，或使用下方按钮选择图片</div>
+  <div class="toolbar">
+    <label class="file-label">选择图片<input id="fileInput" type="file" accept="image/*"></label>
+    <button id="rescan" type="button" disabled>重新识别</button>
+    <span class="status" id="status" role="status">尚未载入图片。</span>
+  </div>
+  <div class="stage"><canvas id="canvas" aria-label="原图及日期戳候选框"></canvas></div>
+  <section class="results" aria-live="polite">
+    <h2>候选区域</h2>
+    <div id="results" class="note">载入图片后，候选框坐标会以原图左上角为原点显示。</div>
+  </section>
+  <p class="note">置信度是基于颜色比例、区域尺寸和长宽比的启发式分数，不代表文字识别结果。识别只定位区域，不读取日期内容。</p>
+  <script>
+  (() => {
+    "use strict";
+    const input = document.getElementById("fileInput");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const status = document.getElementById("status");
+    const results = document.getElementById("results");
+    const filterStats = document.createElement("div");
+    filterStats.className = "note";
+    results.after(filterStats);
+    const dropzone = document.getElementById("dropzone");
+    const rescan = document.getElementById("rescan");
+    let sourceImage = null;
+    let candidates = [];
+
+    function isStampColor(r, g, b) {
+      const max = Math.max(r, g, b), min = Math.min(r, g, b);
+      const delta = max - min;
+      if (max < 75 || delta < 45) return false;
+      let hue;
+      if (max === r) hue = 60 * (((g - b) / delta) % 6);
+      else if (max === g) hue = 60 * ((b - r) / delta + 2);
+      else hue = 60 * ((r - g) / delta + 4);
+      if (hue < 0) hue += 360;
+      const saturation = delta / max;
+      return saturation >= 0.32 && (hue <= 42 || hue >= 345);
+    }
+
+    function activeRuns(projection, minimum, joinGap) {
+      const runs = [];
+      let start = -1, last = -1;
+      for (let i = 0; i < projection.length; i++) {
+        if (projection[i] >= minimum) {
+          if (start < 0) start = i;
+          last = i;
+        } else if (start >= 0 && i - last > joinGap) {
+          runs.push([start, last + 1]); start = -1; last = -1;
+        }
+      }
+      if (start >= 0) runs.push([start, last + 1]);
+      return runs;
+    }
+
+    function countQualifyingBlobs(mask, imageWidth, box) {
+      const { x, y, w, h } = box;
+      const visited = new Uint8Array(w * h);
+      const minHeight = h * 0.45;
+      const maxWidth = w * 0.25;
+      const minArea = w * h * 0.003;
+      let qualifying = 0;
+      for (let localY = 0; localY < h; localY++) {
+        for (let localX = 0; localX < w; localX++) {
+          const start = localY * w + localX;
+          if (visited[start]) continue;
+          visited[start] = 1;
+          if (!mask[(y + localY) * imageWidth + x + localX]) continue;
+          const queue = [start];
+          let head = 0, area = 0;
+          let minX = localX, maxX = localX, minY = localY, maxY = localY;
+          while (head < queue.length) {
+            const point = queue[head++];
+            const px = point % w, py = Math.floor(point / w);
+            area++;
+            minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+            minY = Math.min(minY, py); maxY = Math.max(maxY, py);
+            const left = point - 1, right = point + 1, above = point - w, below = point + w;
+            if (px > 0 && !visited[left]) {
+              visited[left] = 1;
+              if (mask[(y + py) * imageWidth + x + px - 1]) queue.push(left);
+            }
+            if (px + 1 < w && !visited[right]) {
+              visited[right] = 1;
+              if (mask[(y + py) * imageWidth + x + px + 1]) queue.push(right);
+            }
+            if (py > 0 && !visited[above]) {
+              visited[above] = 1;
+              if (mask[(y + py - 1) * imageWidth + x + px]) queue.push(above);
+            }
+            if (py + 1 < h && !visited[below]) {
+              visited[below] = 1;
+              if (mask[(y + py + 1) * imageWidth + x + px]) queue.push(below);
+            }
+          }
+          const blobWidth = maxX - minX + 1;
+          const blobHeight = maxY - minY + 1;
+          if (blobHeight >= minHeight && blobWidth <= maxWidth && area >= minArea) qualifying++;
+        }
+      }
+      return qualifying;
+    }
+
+    function detect(imageData, width, height) {
+      const { data } = imageData;
+      const rows = new Uint32Array(height);
+      const mask = new Uint8Array(width * height);
+      let total = 0;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const p = (y * width + x) * 4;
+          if (data[p + 3] > 100 && isStampColor(data[p], data[p + 1], data[p + 2])) {
+            mask[y * width + x] = 1; rows[y]++; total++;
+          }
+        }
+      }
+      const filtered = { insufficientBlobs: 0, warmDensity: 0, edgeStrip: 0 };
+      if (!total) return { candidates: [], filtered };
+      const rowMin = Math.max(2, Math.floor(width * 0.0008));
+      const bands = activeRuns(rows, rowMin, 2);
+      const rawBoxes = [];
+      for (const [y0, y1] of bands) {
+        const bandHeight = y1 - y0;
+        if (bandHeight < 5) continue;
+        const columns = new Uint32Array(width);
+        const originalColumns = new Uint32Array(width);
+        const dilationRadius = Math.max(Math.floor(bandHeight / 2), Math.floor(width * 0.005));
+        for (let y = y0; y < y1; y++) {
+          const offset = y * width;
+          const dilated = new Int32Array(width + 1);
+          for (let x = 0; x < width; x++) {
+            if (!mask[offset + x]) continue;
+            originalColumns[x]++;
+            const left = Math.max(0, x - dilationRadius);
+            const right = Math.min(width, x + dilationRadius + 1);
+            dilated[left]++;
+            dilated[right]--;
+          }
+          let active = 0;
+          for (let x = 0; x < width; x++) { active += dilated[x]; if (active > 0) columns[x]++; }
+        }
+        const colMin = Math.max(1, Math.floor(bandHeight * 0.035));
+        const groups = activeRuns(columns, colMin, 0);
+        for (const [x0, x1] of groups) {
+          let originalLeft = x1, originalRight = x0;
+          for (let x = x0; x < x1; x++) {
+            if (originalColumns[x]) { originalLeft = Math.min(originalLeft, x); originalRight = x + 1; }
+          }
+          if (originalRight > originalLeft) rawBoxes.push({ x: originalLeft, y: y0, w: originalRight - originalLeft, h: bandHeight });
+        }
+      }
+
+      const merged = [];
+      for (const box of rawBoxes) {
+        let current = { ...box };
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (let i = merged.length - 1; i >= 0; i--) {
+            const other = merged[i];
+            const verticalOverlap = Math.max(0, Math.min(current.y + current.h, other.y + other.h) - Math.max(current.y, other.y));
+            const overlapRatio = verticalOverlap / Math.min(current.h, other.h);
+            const gap = Math.max(0, Math.max(current.x, other.x) - Math.min(current.x + current.w, other.x + other.w));
+            if (overlapRatio > 0.5 && gap < 2 * Math.max(current.h, other.h)) {
+              const left = Math.min(current.x, other.x), top = Math.min(current.y, other.y);
+              const right = Math.max(current.x + current.w, other.x + other.w);
+              const bottom = Math.max(current.y + current.h, other.y + other.h);
+              current = { x: left, y: top, w: right - left, h: bottom - top };
+              merged.splice(i, 1);
+              changed = true;
+            }
+          }
+        }
+        merged.push(current);
+      }
+
+      const found = [];
+      for (const box of merged) {
+        const { x: x0, y: y0, w, h } = box;
+        const aspect = w / h;
+        let pixels = 0;
+        for (let y = y0; y < y0 + h; y++) {
+          const offset = y * width;
+          for (let x = x0; x < x0 + w; x++) pixels += mask[offset + x];
+        }
+        const warmRatio = pixels / (w * h);
+        const blobCount = countQualifyingBlobs(mask, width, box);
+        const edgeStrip = y0 <= height * 0.01 && w >= width * 0.35 && h >= height * 0.06;
+        console.log("日期戳候选诊断", { x: x0, y: y0, w, h, warmRatio, blobCount, aspect, edgeStrip });
+
+        if (blobCount < 4) { filtered.insufficientBlobs++; continue; }
+        if (warmRatio > 0.65) { filtered.warmDensity++; continue; }
+        if (edgeStrip) { filtered.edgeStrip++; continue; }
+        if (w < Math.max(14, width * 0.012) || h < 7 || aspect < 2.5 || aspect > 10) continue;
+        if (pixels < 22 || warmRatio < 0.025) continue;
+        const shape = Math.min(1, aspect / 3.2);
+        const coverage = Math.min(1, warmRatio / 0.22);
+        const size = Math.min(1, pixels / 500);
+        const confidence = Math.round(100 * (0.48 * coverage + 0.32 * shape + 0.20 * size));
+        found.push({ x: x0, y: y0, w, h, confidence, pixels, warmRatio, blobCount, aspect, edgeStrip });
+      }
+      return { candidates: found.sort((a, b) => b.confidence - a.confidence).slice(0, 50), filtered };
+    }
+
+    function paint() {
+      if (!sourceImage) return;
+      canvas.width = sourceImage.naturalWidth;
+      canvas.height = sourceImage.naturalHeight;
+      ctx.drawImage(sourceImage, 0, 0);
+      ctx.lineWidth = Math.max(2, Math.round(canvas.width / 500));
+      ctx.font = `bold ${Math.max(14, Math.round(canvas.width / 60))}px sans-serif`;
+      candidates.forEach((c, i) => {
+        ctx.strokeStyle = "#00d36f";
+        ctx.fillStyle = "rgba(0, 0, 0, .78)";
+        ctx.strokeRect(c.x, c.y, c.w, c.h);
+        const label = `${i + 1} · ${c.confidence}%`;
+        const labelY = Math.max(0, c.y - Math.max(22, canvas.width / 60));
+        ctx.fillRect(c.x, labelY, ctx.measureText(label).width + 10, Math.max(22, canvas.width / 60));
+        ctx.fillStyle = "white";
+        ctx.fillText(label, c.x + 5, labelY + Math.max(16, canvas.width / 80));
+      });
+    }
+
+    function showCandidates() {
+      if (!candidates.length) {
+        results.textContent = "没有找到明显的橙色或红色候选区域。可尝试更清晰、尺寸更大的扫描图。";
+        return;
+      }
+      results.replaceChildren();
+      candidates.forEach((c, i) => {
+        const row = document.createElement("div");
+        row.className = "candidate";
+        const title = document.createElement("strong");
+        title.textContent = `候选 ${i + 1} · 置信度 ${c.confidence}%`;
+        const detail = document.createElement("div");
+        detail.textContent = `x=${c.x}, y=${c.y}, 宽=${c.w}, 高=${c.h}（原图像素）`;
+        row.append(title, detail);
+        results.append(row);
+      });
+    }
+
+    function runDetection() {
+      if (!sourceImage) return;
+      const width = sourceImage.naturalWidth, height = sourceImage.naturalHeight;
+      if (width * height > 40000000) {
+        status.textContent = "图片超过 4000 万像素，请先缩小后再试。";
+        return;
+      }
+      canvas.width = width; canvas.height = height;
+      ctx.drawImage(sourceImage, 0, 0);
+      try {
+        const pixels = ctx.getImageData(0, 0, width, height);
+        const detection = detect(pixels, width, height);
+        candidates = detection.candidates;
+        const stats = detection.filtered;
+        const filteredCount = stats.insufficientBlobs + stats.warmDensity + stats.edgeStrip;
+        filterStats.textContent = `已过滤 ${filteredCount} 个候选：色块数不足 ${stats.insufficientBlobs} 个、暖色占比过高 ${stats.warmDensity} 个、贴边 ${stats.edgeStrip} 个`;
+        paint(); showCandidates();
+        status.textContent = `已完成本地识别：${candidates.length} 个候选区域。`;
+      } catch (error) {
+        status.textContent = "读取图片像素失败，请换一张常见格式的本地图片。";
+      }
+    }
+
+    function loadFile(file) {
+      if (!file || !file.type.startsWith("image/")) {
+        status.textContent = "请选择常见图片文件。"; return;
+      }
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        if (sourceImage && sourceImage.src.startsWith("blob:")) URL.revokeObjectURL(sourceImage.src);
+        sourceImage = image;
+        rescan.disabled = false;
+        runDetection();
+        URL.revokeObjectURL(url);
+      };
+      image.onerror = () => { URL.revokeObjectURL(url); status.textContent = "无法载入这张图片。"; };
+      image.src = url;
+    }
+
+    input.addEventListener("change", () => loadFile(input.files && input.files[0]));
+    rescan.addEventListener("click", runDetection);
+    ["dragenter", "dragover"].forEach(type => dropzone.addEventListener(type, event => {
+      event.preventDefault(); dropzone.classList.add("active");
+    }));
+    ["dragleave", "drop"].forEach(type => dropzone.addEventListener(type, event => {
+      event.preventDefault(); dropzone.classList.remove("active");
+    }));
+    dropzone.addEventListener("drop", event => loadFile(event.dataTransfer.files[0]));
+    document.addEventListener("dragover", event => event.preventDefault());
+    document.addEventListener("drop", event => event.preventDefault());
+  })();
+  </script>
+</body>
+</html>
